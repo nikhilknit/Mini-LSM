@@ -20,6 +20,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -37,6 +38,8 @@ use crate::mvcc::LsmMvccInner;
 use crate::table::SsTable;
 
 pub type BlockCache = moka::sync::Cache<(usize, usize), Arc<Block>>;
+
+const TOMBSTONE: &[u8] = b"";
 
 /// Represents the state of the storage engine.
 #[derive(Clone)]
@@ -298,7 +301,25 @@ impl LsmStorageInner {
 
     /// Get a key from the storage. In day 7, this can be further optimized by using a bloom filter.
     pub fn get(&self, _key: &[u8]) -> Result<Option<Bytes>> {
-        unimplemented!()
+        let state = self.state.read();
+        if let Some(v) = state.memtable.get(_key) {
+            if v == TOMBSTONE {
+                return Ok(None);
+            }
+            return Ok(Some(v));
+        }
+        Ok(None)
+        /*
+        below code is from GPT
+        let guard = self.state.read(); // guard: RwLockReadGuard<Arc<LsmStorageState>>
+        let state_ref: &LsmStorageState = &**guard; // two * to go from &Arc<T> → &T
+        if let Some(v) = state_ref.memtable.get(_key) {
+            if v.as_ref() == TOMBSTONE {
+                return Ok(None); // tombstone -> treat as deleted
+            }
+            return Ok(Some(v));
+        }
+        */
     }
 
     /// Write a batch of data into the storage. Implement in week 2 day 7.
@@ -307,13 +328,54 @@ impl LsmStorageInner {
     }
 
     /// Put a key-value pair into the storage by writing into the current memtable.
-    pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
-        unimplemented!()
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        loop {
+            // --- QUICK CHECK: read the current memtable and its size without global mutex ---
+            {
+                let state_read = self.state.read(); // RwLock read guard for Arc<LsmStorageState>
+                let mem = Arc::clone(&state_read.memtable); // cheap clone of Arc<MemTable>
+
+                let cur_size = mem.approximate_size();
+
+                // If room exists, insert and return.
+                // NOTE: mem.put should update approximate_size internally (as you implemented).
+                if cur_size < self.options.target_sst_size {
+                    mem.put(key, value)?; // perform insertion (memtable handles size update)
+                    return Ok(());
+                }
+                // else: not enough room, fall through to slow path
+            } // drop read lock here
+
+            // --- SLOW PATH: acquire global mutex, double-check, and freeze if still needed ---
+            let state_lock = self.state_lock.lock(); // MutexGuard<'_, ()>
+
+            // double-check while holding the mutex (but not yet write-lock)
+            {
+                let state_read = self.state.read();
+                let mem = Arc::clone(&state_read.memtable);
+                let cur_size = mem.approximate_size();
+
+                if cur_size < self.options.target_sst_size {
+                    // another thread freed/rotated the memtable already; release mutex and retry quick path
+                    drop(state_read);
+                    drop(state_lock);
+                    continue;
+                }
+            } // drop the read guard
+
+            // call freeze (force_freeze_memtable expects the MutexGuard to be held)
+            self.force_freeze_memtable(&state_lock)?;
+            // drop(state_lock) here when it goes out of scope
+            // now loop to attempt insert into the fresh memtable
+        }
+
+        Ok(())
     }
 
     /// Remove a key from the storage by writing an empty value.
     pub fn delete(&self, _key: &[u8]) -> Result<()> {
-        unimplemented!()
+        self.put(_key, TOMBSTONE);
+        Ok(())
     }
 
     pub(crate) fn path_of_sst_static(path: impl AsRef<Path>, id: usize) -> PathBuf {
@@ -338,7 +400,24 @@ impl LsmStorageInner {
 
     /// Force freeze the current memtable to an immutable memtable
     pub fn force_freeze_memtable(&self, _state_lock_observer: &MutexGuard<'_, ()>) -> Result<()> {
-        unimplemented!()
+        // Acquire write lock on state (this gives RwLockWriteGuard<Arc<LsmStorageState>>)
+        let mut arc_state_guard = self.state.write();
+
+        // Arc::make_mut gives us &mut LsmStorageState (clone-on-write if necessary)
+        let state_mut: &mut LsmStorageState = Arc::make_mut(&mut *arc_state_guard);
+
+        // Create a fresh memtable with a new id
+        let new_memtable = Arc::new(MemTable::create(
+            self.next_sst_id.fetch_add(1, Ordering::Relaxed),
+        ));
+
+        // Replace the active memtable with the new one, extracting the old (frozen) memtable
+        let frozen = std::mem::replace(&mut state_mut.memtable, new_memtable);
+
+        // Move the frozen memtable into immutable list for background flush
+        state_mut.imm_memtables.push(frozen);
+
+        Ok(())
     }
 
     /// Force flush the earliest-created immutable memtable to disk
